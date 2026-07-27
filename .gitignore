@@ -1,0 +1,4 @@
+bin/
+obj/
+verify-build/
+*.user
