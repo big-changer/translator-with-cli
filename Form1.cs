@@ -2,239 +2,437 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Data.Sqlite;
 
 namespace translator_with_cli;
 
 public sealed class Form1 : Form
 {
-    private readonly TextBox inputBox = new();
-    private readonly TextBox outputBox = new();
-    private readonly Label loadingLabel = new();
+    private readonly Panel translationScrollHost = new();
+    private readonly TableLayoutPanel translationStack = new();
+    private readonly List<TranslationInstance> translationInstances = [];
     private readonly Icon appIcon;
-    private readonly RadioButton enJpRadio = new();
-    private readonly RadioButton anyEnRadio = new();
-    private readonly RadioButton codexRadio = new();
-    private readonly RadioButton claudeRadio = new();
-    private readonly System.Windows.Forms.Timer debounceTimer = new();
-    private readonly System.Windows.Forms.Timer spinnerTimer = new();
-
-    private CancellationTokenSource? translationCancellation;
-    private string loadingEngine = string.Empty;
-    private int spinnerFrame;
-    private int requestVersion;
+    private bool isClosing;
     private static readonly string[] SpinnerFrames = ["|", "/", "-", "\\"];
+    private const int InstanceRowHeight = 220;
+    private const int InstanceRowSpacing = 8;
     private const string AppIconFileName = "app.ico";
     private const string FallbackIconFileName = "icon.jpg";
 
     public Form1()
     {
         Text = "Translator";
-        Size = new Size(760, 150);
+        Size = new Size(760, 250);
         StartPosition = FormStartPosition.CenterScreen;
         Font = new Font("Segoe UI", 10F);
         appIcon = LoadAppIcon();
         Icon = appIcon;
 
         BuildUi();
-
-        debounceTimer.Interval = 1000;
-        debounceTimer.Tick += (_, _) =>
-        {
-            debounceTimer.Stop();
-            _ = TranslateAsync();
-        };
-
-        spinnerTimer.Interval = 120;
-        spinnerTimer.Tick += (_, _) =>
-        {
-            spinnerFrame = (spinnerFrame + 1) % SpinnerFrames.Length;
-            loadingLabel.Text = $"{loadingEngine} {SpinnerFrames[spinnerFrame]}";
-        };
+        LoadPersistedState();
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
-        translationCancellation?.Cancel();
-        translationCancellation?.Dispose();
-        debounceTimer.Dispose();
-        spinnerTimer.Dispose();
+        isClosing = true;
+        SavePersistedState();
+
+        foreach (var instance in translationInstances)
+        {
+            instance.Dispose();
+        }
+
         appIcon.Dispose();
         base.OnFormClosed(e);
     }
 
     private void BuildUi()
     {
-        var root = new TableLayoutPanel
+        translationScrollHost.Dock = DockStyle.Fill;
+        translationScrollHost.AutoScroll = true;
+        translationScrollHost.Padding = new Padding(8);
+        translationScrollHost.Resize += (_, _) => ResizeInstanceRows();
+
+        translationStack.Dock = DockStyle.Top;
+        translationStack.AutoSize = true;
+        translationStack.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        translationStack.ColumnCount = 1;
+        translationStack.RowCount = 0;
+        translationStack.Padding = new Padding(8);
+        translationStack.Margin = new Padding(0);
+        translationStack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+        translationScrollHost.Controls.Add(translationStack);
+        Controls.Add(translationScrollHost);
+
+        AddTranslationInstance();
+        SetCompactMinimumSize();
+    }
+
+    private void AddTranslationInstance(string source = "")
+    {
+        var instance = CreateTranslationInstance();
+        instance.InputBox.Text = source;
+        translationInstances.Add(instance);
+        translationStack.RowStyles.Add(new RowStyle(SizeType.Absolute, InstanceRowHeight + InstanceRowSpacing));
+        translationStack.RowCount = translationStack.RowStyles.Count;
+        translationStack.Controls.Add(instance.Container, 0, translationStack.RowCount - 1);
+        ResizeInstanceRows();
+        RefreshRemoveButtons();
+    }
+
+    private void ReplaceTranslationInstances(IEnumerable<PersistedTranslationInstance> persistedInstances)
+    {
+        foreach (var instance in translationInstances.ToArray())
         {
-            Dock = DockStyle.Fill,
-            Padding = new Padding(8),
+            translationStack.Controls.Remove(instance.Container);
+            instance.Dispose();
+        }
+
+        translationInstances.Clear();
+        translationStack.RowStyles.Clear();
+        translationStack.RowCount = 0;
+
+        foreach (var persistedInstance in persistedInstances)
+        {
+            var instance = CreateTranslationInstance();
+            instance.InputBox.Text = persistedInstance.SourceText;
+            instance.OutputBox.Text = persistedInstance.OutputText;
+            instance.EnJpRadio.Checked = persistedInstance.Direction == TranslationDirection.EnglishToJapanese;
+            instance.AnyEnRadio.Checked = persistedInstance.Direction == TranslationDirection.AnyToEnglish;
+            instance.CodexRadio.Checked = persistedInstance.Engine == CliEngine.Codex;
+            instance.ClaudeRadio.Checked = persistedInstance.Engine == CliEngine.Claude;
+            translationInstances.Add(instance);
+            translationStack.RowStyles.Add(new RowStyle(SizeType.Absolute, InstanceRowHeight + InstanceRowSpacing));
+            translationStack.RowCount = translationStack.RowStyles.Count;
+            translationStack.Controls.Add(instance.Container, 0, translationStack.RowCount - 1);
+        }
+
+        if (translationInstances.Count == 0)
+        {
+            AddTranslationInstance();
+            return;
+        }
+
+        ResizeInstanceRows();
+        RefreshRemoveButtons();
+    }
+
+    private TranslationInstance CreateTranslationInstance()
+    {
+        var container = new TableLayoutPanel
+        {
+            Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top,
             ColumnCount = 3,
             RowCount = 1,
-        };
-        root.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-        Controls.Add(root);
-
-        var options = new TableLayoutPanel
-        {
-            Dock = DockStyle.Top,
-            AutoSize = true,
-            ColumnCount = 1,
-            RowCount = 2,
-            Margin = new Padding(0, 0, 10, 0),
+            Height = InstanceRowHeight,
+            Margin = new Padding(0, 0, 0, InstanceRowSpacing),
             Padding = new Padding(0),
         };
-        options.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        options.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        container.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        container.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 132));
+        container.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
 
-        enJpRadio.Text = "en-jp";
-        anyEnRadio.Text = "any-en";
-        anyEnRadio.Checked = true;
-        codexRadio.Text = "codex";
-        codexRadio.Checked = true;
-        claudeRadio.Text = "claude";
-
-        options.Controls.Add(CreateRadioPanel(enJpRadio, anyEnRadio), 0, 0);
-        options.Controls.Add(CreateRadioPanel(codexRadio, claudeRadio), 0, 1);
-
-        inputBox.Dock = DockStyle.Fill;
-        inputBox.Multiline = true;
-        inputBox.ScrollBars = ScrollBars.Vertical;
-        inputBox.AcceptsReturn = true;
-        inputBox.AcceptsTab = true;
-        inputBox.TextChanged += (_, _) =>
+        var inputBox = new TextBox
         {
-            debounceTimer.Stop();
-            debounceTimer.Start();
+            Dock = DockStyle.Fill,
+            Multiline = true,
+            ScrollBars = ScrollBars.Vertical,
+            AcceptsReturn = true,
+            AcceptsTab = true,
+        };
+
+        var outputBox = new TextBox
+        {
+            Dock = DockStyle.Fill,
+            Multiline = true,
+            ScrollBars = ScrollBars.Vertical,
+            ReadOnly = true,
+        };
+
+        var loadingLabel = new Label
+        {
+            Visible = false,
+            AutoSize = false,
+            Size = new Size(96, 24),
+            TextAlign = ContentAlignment.MiddleCenter,
+            BackColor = Color.FromArgb(255, 252, 225),
+            ForeColor = Color.FromArgb(64, 64, 64),
+            BorderStyle = BorderStyle.FixedSingle,
+            Anchor = AnchorStyles.Top | AnchorStyles.Right,
         };
 
         var inputPanel = new Panel
         {
             Dock = DockStyle.Fill,
-            Margin = new Padding(0, 0, 5, 0),
+            Margin = new Padding(0, 0, 6, 0),
         };
         inputPanel.Controls.Add(inputBox);
-
-        loadingLabel.Visible = false;
-        loadingLabel.AutoSize = false;
-        loadingLabel.Size = new Size(96, 24);
-        loadingLabel.TextAlign = ContentAlignment.MiddleCenter;
-        loadingLabel.BackColor = Color.FromArgb(255, 252, 225);
-        loadingLabel.ForeColor = Color.FromArgb(64, 64, 64);
-        loadingLabel.BorderStyle = BorderStyle.FixedSingle;
-        loadingLabel.Anchor = AnchorStyles.Top | AnchorStyles.Right;
         inputPanel.Controls.Add(loadingLabel);
         loadingLabel.BringToFront();
-        inputPanel.Resize += (_, _) => PositionInputLoading(inputPanel);
-
-        static FlowLayoutPanel CreateRadioPanel(params RadioButton[] radios)
-        {
-            var panel = new FlowLayoutPanel
-            {
-                AutoSize = true,
-                FlowDirection = FlowDirection.TopDown,
-                WrapContents = false,
-                Margin = new Padding(0),
-                Padding = new Padding(0),
-            };
-
-            foreach (var radio in radios)
-            {
-                radio.AutoSize = true;
-                radio.Margin = new Padding(0, 0, 0, 4);
-                radio.CheckedChanged += (_, _) =>
-                {
-                    if (radio.Checked)
-                    {
-                        _ = ((Form1)radio.FindForm()!).TranslateAsync();
-                    }
-                };
-                panel.Controls.Add(radio);
-            }
-
-            return panel;
-        }
-
-        outputBox.Dock = DockStyle.Fill;
-        outputBox.Multiline = true;
-        outputBox.ScrollBars = ScrollBars.Vertical;
-        outputBox.ReadOnly = true;
+        inputPanel.Resize += (_, _) => PositionLoading(inputPanel, loadingLabel);
 
         var outputPanel = new Panel
         {
             Dock = DockStyle.Fill,
-            Margin = new Padding(5, 0, 0, 0),
+            Margin = new Padding(6, 0, 0, 0),
         };
         outputPanel.Controls.Add(outputBox);
 
-        root.Controls.Add(options, 0, 0);
-        root.Controls.Add(inputPanel, 1, 0);
-        root.Controls.Add(outputPanel, 2, 0);
+        var enJpRadio = new RadioButton { Text = "en-jp", AutoSize = true, Margin = new Padding(0, 0, 0, 1) };
+        var anyEnRadio = new RadioButton { Text = "any-en", AutoSize = true, Checked = true, Margin = new Padding(0, 0, 0, 1) };
+        var codexRadio = new RadioButton { Text = "codex", AutoSize = true, Checked = true, Margin = new Padding(0, 0, 0, 1) };
+        var claudeRadio = new RadioButton { Text = "claude", AutoSize = true, Margin = new Padding(0, 0, 0, 1) };
 
-        PositionInputLoading(inputPanel);
-        SetCompactMinimumSize(options);
+        var translateButton = new Button
+        {
+            Text = "=>",
+            Width = 104,
+            Height = 30,
+            Margin = new Padding(0, 3, 0, 3),
+        };
+
+        var addButton = new Button
+        {
+            Text = "+",
+            Width = 48,
+            Height = 28,
+            Margin = new Padding(0, 0, 3, 0),
+        };
+
+        var removeButton = new Button
+        {
+            Text = "-",
+            Width = 48,
+            Height = 28,
+            Margin = new Padding(0),
+        };
+
+        var instance = new TranslationInstance(
+            container,
+            inputBox,
+            outputBox,
+            loadingLabel,
+            enJpRadio,
+            anyEnRadio,
+            codexRadio,
+            claudeRadio,
+            translateButton,
+            addButton,
+            removeButton);
+
+        translateButton.Click += (_, _) => _ = TranslateAsync(instance);
+        addButton.Click += (_, _) => AddTranslationInstance();
+        removeButton.Click += (_, _) => RemoveTranslationInstance(instance);
+
+        var toolbar = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false,
+            AutoSize = false,
+            Margin = new Padding(0),
+            Padding = new Padding(10, 0, 10, 0),
+        };
+
+        var directionPanel = CreateRadioPanel(enJpRadio, anyEnRadio);
+        var enginePanel = CreateRadioPanel(codexRadio, claudeRadio);
+        var instanceButtons = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            Margin = new Padding(0),
+            Padding = new Padding(0),
+        };
+        instanceButtons.Controls.Add(addButton);
+        instanceButtons.Controls.Add(removeButton);
+
+        toolbar.Controls.Add(directionPanel);
+        toolbar.Controls.Add(enginePanel);
+        toolbar.Controls.Add(translateButton);
+        toolbar.Controls.Add(instanceButtons);
+
+        container.Controls.Add(inputPanel, 0, 0);
+        container.Controls.Add(toolbar, 1, 0);
+        container.Controls.Add(outputPanel, 2, 0);
+
+        PositionLoading(inputPanel, loadingLabel);
+
+        return instance;
     }
 
-    private async Task TranslateAsync()
+    private static FlowLayoutPanel CreateRadioPanel(params RadioButton[] radios)
     {
-        var version = Interlocked.Increment(ref requestVersion);
-        translationCancellation?.Cancel();
-        translationCancellation?.Dispose();
-        translationCancellation = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var panel = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false,
+            Margin = new Padding(0, 0, 0, 1),
+            Padding = new Padding(0),
+        };
 
-        var source = inputBox.Text;
-        var direction = enJpRadio.Checked ? TranslationDirection.EnglishToJapanese : TranslationDirection.AnyToEnglish;
-        var engine = codexRadio.Checked ? CliEngine.Codex : CliEngine.Claude;
-        var token = translationCancellation.Token;
+        foreach (var radio in radios)
+        {
+            panel.Controls.Add(radio);
+        }
 
-        outputBox.Text = string.Empty;
-        SetLoading(engine, true);
+        return panel;
+    }
+
+    private void RemoveTranslationInstance(TranslationInstance instance)
+    {
+        if (translationInstances.Count <= 1)
+        {
+            RefreshRemoveButtons();
+            return;
+        }
+
+        var row = translationStack.GetRow(instance.Container);
+        translationInstances.Remove(instance);
+        translationStack.Controls.Remove(instance.Container);
+        if (row >= 0 && row < translationStack.RowStyles.Count)
+        {
+            translationStack.RowStyles.RemoveAt(row);
+        }
+
+        translationStack.RowCount = translationStack.RowStyles.Count;
+        instance.Dispose();
+        ReindexInstanceRows();
+        ResizeInstanceRows();
+        RefreshRemoveButtons();
+    }
+
+    private void ResizeInstanceRows()
+    {
+        var width = translationScrollHost.ClientSize.Width
+            - translationScrollHost.Padding.Horizontal
+            - translationStack.Padding.Horizontal;
+        if (translationScrollHost.VerticalScroll.Visible)
+        {
+            width -= SystemInformation.VerticalScrollBarWidth;
+        }
+
+        foreach (var instance in translationInstances)
+        {
+            instance.Container.Width = Math.Max(480, width);
+        }
+    }
+
+    private void ReindexInstanceRows()
+    {
+        for (var index = 0; index < translationInstances.Count; index++)
+        {
+            translationStack.SetRow(translationInstances[index].Container, index);
+        }
+    }
+
+    private void RefreshRemoveButtons()
+    {
+        if (translationInstances.Count == 0 && !isClosing)
+        {
+            AddTranslationInstance();
+            return;
+        }
+
+        var canRemove = translationInstances.Count > 1;
+        foreach (var instance in translationInstances)
+        {
+            instance.RemoveButton.Enabled = canRemove;
+        }
+    }
+
+    private void LoadPersistedState()
+    {
+        var store = AppStateStore.Load();
+        if (store is null)
+        {
+            return;
+        }
+
+        if (store.WindowSize is { Width: > 0, Height: > 0 })
+        {
+            Size = store.WindowSize.Value;
+        }
+
+        ReplaceTranslationInstances(store.Instances);
+    }
+
+    private void SavePersistedState()
+    {
+        var state = new PersistedAppState(
+            Size,
+            translationInstances.Select(instance => new PersistedTranslationInstance(
+                instance.InputBox.Text,
+                instance.OutputBox.Text,
+                instance.EnJpRadio.Checked ? TranslationDirection.EnglishToJapanese : TranslationDirection.AnyToEnglish,
+                instance.CodexRadio.Checked ? CliEngine.Codex : CliEngine.Claude)).ToList());
+
+        AppStateStore.Save(state);
+    }
+
+    private async Task TranslateAsync(TranslationInstance instance)
+    {
+        var version = Interlocked.Increment(ref instance.RequestVersion);
+        instance.TranslationCancellation?.Cancel();
+        instance.TranslationCancellation?.Dispose();
+        instance.TranslationCancellation = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+
+        var source = instance.InputBox.Text;
+        var direction = instance.EnJpRadio.Checked ? TranslationDirection.EnglishToJapanese : TranslationDirection.AnyToEnglish;
+        var engine = instance.CodexRadio.Checked ? CliEngine.Codex : CliEngine.Claude;
+        var token = instance.TranslationCancellation.Token;
+
+        instance.OutputBox.Text = string.Empty;
+        SetLoading(instance, engine, true);
 
         try
         {
             var result = await CliTranslator.TranslateAsync(engine, direction, source, token);
-            if (version != requestVersion || token.IsCancellationRequested)
+            if (version != instance.RequestVersion || token.IsCancellationRequested)
             {
                 return;
             }
 
-            outputBox.Text = NormalizeForTextBox(result.Trim());
+            instance.OutputBox.Text = NormalizeForTextBox(result.Trim());
         }
         catch (OperationCanceledException)
         {
         }
         catch (Exception ex)
         {
-            if (version == requestVersion)
+            if (version == instance.RequestVersion)
             {
-                outputBox.Text = ex.Message;
+                instance.OutputBox.Text = ex.Message;
             }
         }
         finally
         {
-            if (version == requestVersion)
+            if (version == instance.RequestVersion)
             {
-                SetLoading(engine, false);
+                SetLoading(instance, engine, false);
             }
         }
     }
 
-    private void SetLoading(CliEngine engine, bool isLoading)
+    private static void SetLoading(TranslationInstance instance, CliEngine engine, bool isLoading)
     {
         if (!isLoading)
         {
-            spinnerTimer.Stop();
-            loadingLabel.Visible = false;
+            instance.SpinnerTimer.Stop();
+            instance.LoadingLabel.Visible = false;
+            instance.TranslateButton.Enabled = true;
             return;
         }
 
-        loadingEngine = engine == CliEngine.Codex ? "codex" : "claude";
-        spinnerFrame = 0;
-        loadingLabel.Text = $"{loadingEngine} {SpinnerFrames[spinnerFrame]}";
-        loadingLabel.Visible = true;
-        loadingLabel.BringToFront();
-        spinnerTimer.Start();
+        instance.TranslateButton.Enabled = false;
+        instance.LoadingEngine = engine == CliEngine.Codex ? "codex" : "claude";
+        instance.SpinnerFrame = 0;
+        instance.LoadingLabel.Text = $"{instance.LoadingEngine} {SpinnerFrames[instance.SpinnerFrame]}";
+        instance.LoadingLabel.Visible = true;
+        instance.LoadingLabel.BringToFront();
+        instance.SpinnerTimer.Start();
     }
 
     private static string NormalizeForTextBox(string value)
@@ -245,17 +443,17 @@ public sealed class Form1 : Form
             .Replace("\n", Environment.NewLine, StringComparison.Ordinal);
     }
 
-    private void PositionInputLoading(Control inputPanel)
+    private static void PositionLoading(Control inputPanel, Control loadingLabel)
     {
         loadingLabel.Location = new Point(
             Math.Max(0, inputPanel.ClientSize.Width - loadingLabel.Width - 20),
             6);
     }
 
-    private void SetCompactMinimumSize(Control options)
+    private void SetCompactMinimumSize()
     {
-        var minimumClientHeight = options.PreferredSize.Height + Padding.Vertical + 16;
-        var minimumClientWidth = 520;
+        var minimumClientHeight = 260;
+        var minimumClientWidth = 620;
         var borderWidth = Width - ClientSize.Width;
         var borderHeight = Height - ClientSize.Height;
 
@@ -266,6 +464,68 @@ public sealed class Form1 : Form
         if (Height < MinimumSize.Height)
         {
             Height = MinimumSize.Height;
+        }
+    }
+
+    private sealed class TranslationInstance : IDisposable
+    {
+        public TranslationInstance(
+            TableLayoutPanel container,
+            TextBox inputBox,
+            TextBox outputBox,
+            Label loadingLabel,
+            RadioButton enJpRadio,
+            RadioButton anyEnRadio,
+            RadioButton codexRadio,
+            RadioButton claudeRadio,
+            Button translateButton,
+            Button addButton,
+            Button removeButton)
+        {
+            Container = container;
+            InputBox = inputBox;
+            OutputBox = outputBox;
+            LoadingLabel = loadingLabel;
+            EnJpRadio = enJpRadio;
+            AnyEnRadio = anyEnRadio;
+            CodexRadio = codexRadio;
+            ClaudeRadio = claudeRadio;
+            TranslateButton = translateButton;
+            AddButton = addButton;
+            RemoveButton = removeButton;
+
+            SpinnerTimer.Interval = 120;
+            SpinnerTimer.Tick += (_, _) =>
+            {
+                SpinnerFrame = (SpinnerFrame + 1) % SpinnerFrames.Length;
+                LoadingLabel.Text = $"{LoadingEngine} {SpinnerFrames[SpinnerFrame]}";
+            };
+        }
+
+        public TableLayoutPanel Container { get; }
+        public TextBox InputBox { get; }
+        public TextBox OutputBox { get; }
+        public Label LoadingLabel { get; }
+        public RadioButton EnJpRadio { get; }
+        public RadioButton AnyEnRadio { get; }
+        public RadioButton CodexRadio { get; }
+        public RadioButton ClaudeRadio { get; }
+        public Button TranslateButton { get; }
+        public Button AddButton { get; }
+        public Button RemoveButton { get; }
+        public System.Windows.Forms.Timer SpinnerTimer { get; } = new();
+        public CancellationTokenSource? TranslationCancellation { get; set; }
+        public string LoadingEngine { get; set; } = string.Empty;
+        public int SpinnerFrame { get; set; }
+        public int RequestVersion;
+
+        public void Dispose()
+        {
+            Interlocked.Increment(ref RequestVersion);
+            TranslationCancellation?.Cancel();
+            TranslationCancellation?.Dispose();
+            SpinnerTimer.Dispose();
+            Container.Dispose();
         }
     }
 
@@ -323,6 +583,194 @@ public sealed class Form1 : Form
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool DestroyIcon(IntPtr hIcon);
+}
+
+internal sealed record PersistedAppState(
+    Size? WindowSize,
+    IReadOnlyList<PersistedTranslationInstance> Instances);
+
+internal sealed record PersistedTranslationInstance(
+    string SourceText,
+    string OutputText,
+    TranslationDirection Direction,
+    CliEngine Engine);
+
+internal static class AppStateStore
+{
+    private const string DatabaseFileName = "translator-state.db";
+
+    public static PersistedAppState? Load()
+    {
+        try
+        {
+            using var connection = OpenConnection();
+            EnsureSchema(connection);
+
+            var windowSize = LoadWindowSize(connection);
+            var instances = new List<PersistedTranslationInstance>();
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                SELECT source_text, output_text, direction, engine
+                FROM translation_instances
+                ORDER BY position;
+                """;
+
+            using var reader = command.ExecuteReader();
+            while (reader.Read())
+            {
+                instances.Add(new PersistedTranslationInstance(
+                    reader.GetString(0),
+                    reader.GetString(1),
+                    ParseTranslationDirection(reader.GetString(2)),
+                    ParseCliEngine(reader.GetString(3))));
+            }
+
+            return new PersistedAppState(windowSize, instances);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static void Save(PersistedAppState state)
+    {
+        try
+        {
+            using var connection = OpenConnection();
+            EnsureSchema(connection);
+            using var transaction = connection.BeginTransaction();
+
+            ExecuteNonQuery(connection, transaction, "DELETE FROM app_state;");
+            ExecuteNonQuery(connection, transaction, "DELETE FROM translation_instances;");
+
+            if (state.WindowSize is { } windowSize)
+            {
+                SaveAppStateValue(connection, transaction, "window_width", windowSize.Width.ToString());
+                SaveAppStateValue(connection, transaction, "window_height", windowSize.Height.ToString());
+            }
+
+            for (var index = 0; index < state.Instances.Count; index++)
+            {
+                var instance = state.Instances[index];
+                using var command = connection.CreateCommand();
+                command.Transaction = transaction;
+                command.CommandText = """
+                    INSERT INTO translation_instances
+                        (position, source_text, output_text, direction, engine)
+                    VALUES
+                        ($position, $source_text, $output_text, $direction, $engine);
+                    """;
+                command.Parameters.AddWithValue("$position", index);
+                command.Parameters.AddWithValue("$source_text", instance.SourceText);
+                command.Parameters.AddWithValue("$output_text", instance.OutputText);
+                command.Parameters.AddWithValue("$direction", instance.Direction.ToString());
+                command.Parameters.AddWithValue("$engine", instance.Engine.ToString());
+                command.ExecuteNonQuery();
+            }
+
+            transaction.Commit();
+        }
+        catch
+        {
+        }
+    }
+
+    private static SqliteConnection OpenConnection()
+    {
+        var directory = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "translator-with-cli");
+        Directory.CreateDirectory(directory);
+
+        var connection = new SqliteConnection($"Data Source={Path.Combine(directory, DatabaseFileName)}");
+        connection.Open();
+        return connection;
+    }
+
+    private static void EnsureSchema(SqliteConnection connection)
+    {
+        ExecuteNonQuery(connection, null, """
+            CREATE TABLE IF NOT EXISTS app_state (
+                key TEXT PRIMARY KEY NOT NULL,
+                value TEXT NOT NULL
+            );
+            """);
+
+        ExecuteNonQuery(connection, null, """
+            CREATE TABLE IF NOT EXISTS translation_instances (
+                position INTEGER PRIMARY KEY NOT NULL,
+                source_text TEXT NOT NULL,
+                output_text TEXT NOT NULL,
+                direction TEXT NOT NULL,
+                engine TEXT NOT NULL
+            );
+            """);
+    }
+
+    private static Size? LoadWindowSize(SqliteConnection connection)
+    {
+        var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT key, value FROM app_state;";
+        using var reader = command.ExecuteReader();
+        while (reader.Read())
+        {
+            values[reader.GetString(0)] = reader.GetString(1);
+        }
+
+        if (values.TryGetValue("window_width", out var widthValue)
+            && values.TryGetValue("window_height", out var heightValue)
+            && int.TryParse(widthValue, out var width)
+            && int.TryParse(heightValue, out var height))
+        {
+            return new Size(width, height);
+        }
+
+        return null;
+    }
+
+    private static void SaveAppStateValue(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        string key,
+        string value)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            INSERT INTO app_state (key, value)
+            VALUES ($key, $value);
+            """;
+        command.Parameters.AddWithValue("$key", key);
+        command.Parameters.AddWithValue("$value", value);
+        command.ExecuteNonQuery();
+    }
+
+    private static void ExecuteNonQuery(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        string commandText)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = commandText;
+        command.ExecuteNonQuery();
+    }
+
+    private static TranslationDirection ParseTranslationDirection(string value)
+    {
+        return Enum.TryParse<TranslationDirection>(value, out var direction)
+            ? direction
+            : TranslationDirection.AnyToEnglish;
+    }
+
+    private static CliEngine ParseCliEngine(string value)
+    {
+        return Enum.TryParse<CliEngine>(value, out var engine)
+            ? engine
+            : CliEngine.Codex;
+    }
 }
 
 internal enum TranslationDirection
